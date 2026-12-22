@@ -480,7 +480,14 @@ export class DeliveryManager extends EventEmitter {
     // BullMQ's maximum priority value (PRIORITY_LIMIT = 2^21 - 1).
     const lowestPriority = 2097151;
     const value = priority || 0;
-    return value === 0 ? lowestPriority : value;
+    if (value === 0) {
+      return lowestPriority;
+    }
+    // Bull accepted priorities up to MAX_INT, but BullMQ rejects anything
+    // above PRIORITY_LIMIT. Clamp such legacy values to the lowest explicit
+    // priority (just ahead of default-priority jobs), so they still enqueue
+    // and still run before default-priority jobs.
+    return Math.min(value, lowestPriority - 1);
   }
 
   private calculateRetryDelay(
