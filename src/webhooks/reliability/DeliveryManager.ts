@@ -313,8 +313,9 @@ export class DeliveryManager extends EventEmitter {
     };
 
     // Check for exactly-once delivery
+    let idempotencyKey: string | undefined;
     if (deliveryOptions.mode === 'exactly_once') {
-      const idempotencyKey = this.generateIdempotencyKey(event, handler);
+      idempotencyKey = this.generateIdempotencyKey(event, handler);
       if (this.idempotencyCache.has(idempotencyKey)) {
         this.logger.debug('Duplicate delivery prevented', {
           eventId: event.id,
@@ -327,15 +328,23 @@ export class DeliveryManager extends EventEmitter {
     }
 
     // Add to queue
-    await this.addWithBullPriority(
-      this.mainQueue,
-      'deliver',
-      job,
-      handler.priority,
-      {
-        delay: 0,
+    try {
+      await this.addWithBullPriority(
+        this.mainQueue,
+        'deliver',
+        job,
+        handler.priority,
+        {
+          delay: 0,
+        }
+      );
+    } catch (error) {
+      // Enqueue failed, so allow a later exactly-once retry of this pair.
+      if (idempotencyKey !== undefined) {
+        this.idempotencyCache.delete(idempotencyKey);
       }
-    );
+      throw error;
+    }
 
     if (this.config.enableMetrics) {
       this.metrics.totalJobs++;
@@ -624,9 +633,10 @@ export class DeliveryManager extends EventEmitter {
     // into the ceiling while few distinct priorities are pending.
     'if #distinct > 0 and currentRank[distinct[#distinct]] > maxRank / 2 then',
     '  for i, pr in ipairs(distinct) do',
-    '    if currentRank[pr] ~= i then',
-    '      for _, id in ipairs(groupMembers(pr)) do setRank(id, i) end',
-    '      currentRank[pr] = i',
+    '    local denseRank = math.min(i, maxRank)',
+    '    if currentRank[pr] ~= denseRank then',
+    '      for _, id in ipairs(groupMembers(pr)) do setRank(id, denseRank) end',
+    '      currentRank[pr] = denseRank',
     '    end',
     '  end',
     'end',
