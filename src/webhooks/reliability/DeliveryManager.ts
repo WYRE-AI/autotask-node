@@ -138,9 +138,16 @@ export class DeliveryManager extends EventEmitter {
       db: this.config.redis.db || 0,
     };
 
-    // BullMQ forbids colons in queue names, so use a hyphen before each suffix.
-    this.mainQueue = new Queue<DeliveryJob>(`${this.config.queuePrefix}-main`, {
+    // BullMQ forbids ':' in queue names, but Bull accepted ':' inside
+    // queuePrefix (e.g. 'tenant:acme'). Keep the colon-free names 'main',
+    // 'retry' and 'dlq', and namespace them with the configurable prefix via
+    // BullMQ's Redis key prefix: keys are '<queuePrefix>:<name>:...'.
+    const prefix = this.config.queuePrefix;
+
+    // Main processing queue
+    this.mainQueue = new Queue<DeliveryJob>('main', {
       connection,
+      prefix,
       defaultJobOptions: {
         removeOnComplete: 100,
         removeOnFail: 50,
@@ -149,29 +156,25 @@ export class DeliveryManager extends EventEmitter {
     });
 
     // Retry queue for failed jobs
-    this.retryQueue = new Queue<DeliveryJob>(
-      `${this.config.queuePrefix}-retry`,
-      {
-        connection,
-        defaultJobOptions: {
-          removeOnComplete: 100,
-          removeOnFail: 50,
-          attempts: 1,
-        },
-      }
-    );
+    this.retryQueue = new Queue<DeliveryJob>('retry', {
+      connection,
+      prefix,
+      defaultJobOptions: {
+        removeOnComplete: 100,
+        removeOnFail: 50,
+        attempts: 1,
+      },
+    });
 
     // Dead letter queue for permanently failed jobs
-    this.deadLetterQueue = new Queue<DeliveryJob>(
-      `${this.config.queuePrefix}-dlq`,
-      {
-        connection,
-        defaultJobOptions: {
-          removeOnComplete: 1000,
-          removeOnFail: false,
-        },
-      }
-    );
+    this.deadLetterQueue = new Queue<DeliveryJob>('dlq', {
+      connection,
+      prefix,
+      defaultJobOptions: {
+        removeOnComplete: 1000,
+        removeOnFail: false,
+      },
+    });
 
     for (const queue of [
       this.mainQueue,
@@ -189,17 +192,17 @@ export class DeliveryManager extends EventEmitter {
     this.mainWorker = new Worker<DeliveryJob>(
       this.mainQueue.name,
       async job => this.processDelivery(job.data),
-      { connection }
+      { connection, prefix }
     );
     this.retryWorker = new Worker<DeliveryJob>(
       this.retryQueue.name,
       async job => this.processRetry(job.data),
-      { connection }
+      { connection, prefix }
     );
     this.deadLetterWorker = new Worker<DeliveryJob>(
       this.deadLetterQueue.name,
       async job => this.processManualIntervention(job.data),
-      { connection }
+      { connection, prefix }
     );
 
     this.setupWorkerEventHandlers();
@@ -678,15 +681,18 @@ export class DeliveryManager extends EventEmitter {
     };
     dlq: { waiting: number; active: number; completed: number; failed: number };
   }> {
+    // BullMQ keeps jobs enqueued with a nonzero priority in a separate
+    // 'prioritized' state, whereas Bull counted them as waiting. Include both
+    // so the waiting counts still cover every runnable job.
     const [mainStats, retryStats, dlqStats] = await Promise.all([
-      this.mainQueue.getWaiting(),
-      this.retryQueue.getWaiting(),
-      this.deadLetterQueue.getWaiting(),
+      this.mainQueue.getJobCounts('waiting', 'prioritized'),
+      this.retryQueue.getJobCounts('waiting', 'prioritized'),
+      this.deadLetterQueue.getJobCounts('waiting', 'prioritized'),
     ]);
 
     return {
       main: {
-        waiting: mainStats.length,
+        waiting: (mainStats.waiting ?? 0) + (mainStats.prioritized ?? 0),
         active: await this.mainQueue.getActive().then(jobs => jobs.length),
         completed: await this.mainQueue
           .getCompleted()
@@ -694,7 +700,7 @@ export class DeliveryManager extends EventEmitter {
         failed: await this.mainQueue.getFailed().then(jobs => jobs.length),
       },
       retry: {
-        waiting: retryStats.length,
+        waiting: (retryStats.waiting ?? 0) + (retryStats.prioritized ?? 0),
         active: await this.retryQueue.getActive().then(jobs => jobs.length),
         completed: await this.retryQueue
           .getCompleted()
@@ -702,7 +708,7 @@ export class DeliveryManager extends EventEmitter {
         failed: await this.retryQueue.getFailed().then(jobs => jobs.length),
       },
       dlq: {
-        waiting: dlqStats.length,
+        waiting: (dlqStats.waiting ?? 0) + (dlqStats.prioritized ?? 0),
         active: await this.deadLetterQueue
           .getActive()
           .then(jobs => jobs.length),
