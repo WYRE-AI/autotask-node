@@ -141,8 +141,15 @@ export class DeliveryManager extends EventEmitter {
     // BullMQ forbids ':' in queue names, but Bull accepted ':' inside
     // queuePrefix (e.g. 'tenant:acme'). Keep the colon-free names 'main',
     // 'retry' and 'dlq', and namespace them with the configurable prefix via
-    // BullMQ's Redis key prefix: keys are '<queuePrefix>:<name>:...'.
-    const prefix = this.config.queuePrefix;
+    // BullMQ's Redis key prefix.
+    //
+    // Bull stored keys as 'bull:<queueName>:...', i.e.
+    // 'bull:<queuePrefix>:main|:retry|:dlq:...'. Prefixing the BullMQ keys
+    // with 'bullmq:' keeps them out of that legacy 'bull:' key space: using
+    // queuePrefix alone would let a deployment with queuePrefix 'bull:tenant'
+    // open the legacy queues of a deployment with queuePrefix 'tenant' on a
+    // shared Redis. Keys are 'bullmq:<queuePrefix>:<name>:...'.
+    const prefix = `bullmq:${this.config.queuePrefix}`;
 
     // Main processing queue
     this.mainQueue = new Queue<DeliveryJob>('main', {
@@ -319,7 +326,7 @@ export class DeliveryManager extends EventEmitter {
     // Add to queue
     await this.mainQueue.add('deliver', job, {
       delay: 0,
-      priority: handler.priority || 0,
+      priority: this.toBullMqPriority(handler.priority),
     });
 
     if (this.config.enableMetrics) {
@@ -444,7 +451,7 @@ export class DeliveryManager extends EventEmitter {
 
     await this.retryQueue.add('retry', job, {
       delay,
-      priority: job.handler.priority || 0,
+      priority: this.toBullMqPriority(job.handler.priority),
     });
 
     if (this.config.enableMetrics) {
@@ -458,6 +465,22 @@ export class DeliveryManager extends EventEmitter {
       maxAttempts: job.maxAttempts,
       delay,
     });
+  }
+
+  /**
+   * Bull treated priority 0 (the default when handler.priority is unset) as
+   * unprioritized and ran every explicitly prioritized job before it, with
+   * lower numbers first. BullMQ does the opposite for priority 0: those jobs
+   * go to 'wait', which workers drain before the 'prioritized' set. Enqueue
+   * default-priority jobs with BullMQ's lowest priority instead, so explicit
+   * priorities still run first and equal priorities stay FIFO (BullMQ orders
+   * equal priorities by insertion).
+   */
+  private toBullMqPriority(priority?: number): number {
+    // BullMQ's maximum priority value (PRIORITY_LIMIT = 2^21 - 1).
+    const lowestPriority = 2097151;
+    const value = priority || 0;
+    return value === 0 ? lowestPriority : value;
   }
 
   private calculateRetryDelay(
@@ -498,7 +521,7 @@ export class DeliveryManager extends EventEmitter {
     job.completedAt = new Date();
 
     await this.deadLetterQueue.add('manual', job, {
-      priority: job.handler.priority || 0,
+      priority: this.toBullMqPriority(job.handler.priority),
     });
 
     if (this.config.enableMetrics) {
@@ -648,7 +671,11 @@ export class DeliveryManager extends EventEmitter {
       job.attempt = 1; // Reset attempt count
       job.error = undefined;
 
-      await this.mainQueue.add('deliver', job);
+      // Bull enqueued this without a priority (Bull priority 0); keep that
+      // default, mapped to BullMQ's ordering.
+      await this.mainQueue.add('deliver', job, {
+        priority: this.toBullMqPriority(),
+      });
       await dlqJob.remove();
 
       this.logger.info('Dead letter job requeued', { jobId });
