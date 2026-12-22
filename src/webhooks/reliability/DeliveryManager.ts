@@ -4,9 +4,8 @@
 
 import winston from 'winston';
 import { EventEmitter } from 'events';
-import { Queue, Worker, Job } from 'bullmq';
+import { Queue, Worker } from 'bullmq';
 import type { JobsOptions } from 'bullmq';
-import { randomUUID } from 'crypto';
 import Redis from 'ioredis';
 import {
   WebhookEvent,
@@ -501,9 +500,6 @@ export class DeliveryManager extends EventEmitter {
    * 2097151 and stay last.
    */
   private static readonly LOWEST_PRIORITY = 2097151;
-  // Temporary delay for explicitly prioritized jobs while they are ranked.
-  private static readonly PRIORITY_HOLD_MS = 24 * 60 * 60 * 1000;
-
   private priorityIndexKey(queue: Queue<DeliveryJob>): string {
     return this.queueKeyPrefix + ':' + queue.name + ':bull-priority-index';
   }
@@ -524,133 +520,163 @@ export class DeliveryManager extends EventEmitter {
       return;
     }
 
-    // Hold the new job in 'delayed' until it has its final rank, so a worker
-    // cannot pick it up while it still carries the placeholder priority.
-    const callerDelay = typeof opts.delay === 'number' ? opts.delay : 0;
-    const lockToken = await this.acquirePriorityLock(queue);
-    let added: Job<DeliveryJob> | undefined;
-    try {
-      added = await queue.add(name, job, {
-        ...opts,
-        delay: callerDelay > 0 ? callerDelay : DeliveryManager.PRIORITY_HOLD_MS,
-        priority: 1,
-      });
-      await this.redis.zadd(
-        this.priorityIndexKey(queue),
-        value,
-        String(added.id)
-      );
-      await this.rerankPendingJobs(queue);
-      if (callerDelay <= 0) {
-        await added.promote();
-      }
-    } catch (error) {
-      if (added && callerDelay <= 0) {
-        // Do not strand the job in the holding delay.
-        await added.promote().catch(() => undefined);
-      }
-      throw error;
-    } finally {
-      await this.releasePriorityLock(queue, lockToken);
-    }
+    // Explicit priorities (including fractional ones and values above
+    // BullMQ's limit) are inserted by one Redis script, so the job is stored
+    // with its final rank and placement in a single atomic step: there is no
+    // staging delay, promotion handoff or producer lock.
+    const delay = typeof opts.delay === 'number' ? opts.delay : 0;
+    const defaults = (queue.opts.defaultJobOptions ?? {}) as JobsOptions;
+    const optsTemplate = JSON.stringify({
+      priority: 0,
+      removeOnFail: defaults.removeOnFail,
+      removeOnComplete: defaults.removeOnComplete,
+      delay,
+      attempts: defaults.attempts ?? 0,
+    });
+    const base = this.queueKeyPrefix + ':' + queue.name + ':';
+    await this.redis.eval(
+      DeliveryManager.ADD_PRIORITIZED_LUA,
+      9,
+      base + 'marker',
+      base + 'meta',
+      base + 'id',
+      base + 'prioritized',
+      base + 'delayed',
+      this.priorityIndexKey(queue),
+      base + 'wait',
+      base + 'events',
+      base + 'pc',
+      base,
+      name,
+      JSON.stringify(job),
+      Date.now(),
+      delay,
+      value,
+      optsTemplate
+    );
   }
 
   /**
-   * Re-rank the pending (waiting, prioritized or delayed) jobs of a queue by
-   * their original Bull priority. Must be called while holding the queue's
-   * priority lock.
+   * Atomically enqueue an explicitly prioritized job with Bull ordering.
+   *
+   * The queue's priority index (KEYS[6]) holds pending job ids scored by
+   * their original priority. Stale entries are dropped, the distinct pending
+   * priorities are ranked densely into 1..2097150, and groups ranked after a
+   * newly inserted priority are shifted up by one (only those groups are
+   * rewritten). The new job is then stored exactly as BullMQ's add scripts
+   * store it, placed in 'prioritized' or 'delayed' with its final rank.
+   *
+   * ARGV: [1] key base, [2] name, [3] JSON data, [4] timestamp, [5] delay,
+   *       [6] original priority, [7] opts JSON template with "priority":0.
    */
-  private async rerankPendingJobs(queue: Queue<DeliveryJob>): Promise<void> {
-    const indexKey = this.priorityIndexKey(queue);
-    const pending = await queue.getJobs(['waiting', 'prioritized', 'delayed']);
-    const pendingIds = new Set(pending.map(j => String(j.id)));
-
-    // Drop index entries whose jobs are no longer pending (processed or
-    // removed).
-    const indexed = await this.redis.zrange(indexKey, 0, -1);
-    const stale = indexed.filter(id => !pendingIds.has(id));
-    if (stale.length > 0) {
-      await this.redis.zrem(indexKey, ...stale);
-    }
-
-    // Jobs in Bull order: original priority ascending, ties by insertion
-    // (BullMQ job ids increase with insertion).
-    const scored = await this.redis.zrange(indexKey, 0, -1, 'WITHSCORES');
-    const explicit: { id: string; priority: number }[] = [];
-    for (let i = 0; i < scored.length; i += 2) {
-      explicit.push({ id: scored[i], priority: Number(scored[i + 1]) });
-    }
-    explicit.sort(
-      (a, b) =>
-        a.priority - b.priority ||
-        Number(a.id) - Number(b.id) ||
-        a.id.localeCompare(b.id)
-    );
-
-    const base = this.queueKeyPrefix + ':' + queue.name + ':';
-    const args: (string | number)[] = [base];
-    explicit.forEach((entry, index) => {
-      args.push(entry.id, index + 1);
-    });
-    // Apply all ranks atomically. Jobs in the prioritized set keep their
-    // priority counter, which preserves insertion order for equal ranks;
-    // delayed jobs pick up the stored priority when they are promoted.
-    await this.redis.eval(
-      DeliveryManager.APPLY_RANKS_LUA,
-      1,
-      base + 'prioritized',
-      ...args
-    );
-  }
-
-  private static readonly APPLY_RANKS_LUA = [
+  private static readonly ADD_PRIORITIZED_LUA = [
     'local base = ARGV[1]',
+    'local name = ARGV[2]',
+    'local data = ARGV[3]',
+    'local timestamp = tonumber(ARGV[4])',
+    'local delay = tonumber(ARGV[5])',
+    'local p = tonumber(ARGV[6])',
+    'local optsTemplate = ARGV[7]',
+    'local indexKey = KEYS[6]',
+    'local prioritizedKey = KEYS[4]',
+    'local delayedKey = KEYS[5]',
+    'local pcKey = KEYS[9]',
+    'local markerKey = KEYS[1]',
+    'local eventsKey = KEYS[8]',
     'local maxRank = 2097150',
-    'for i = 2, #ARGV, 2 do',
-    '  local id = ARGV[i]',
-    '  local rank = math.min(tonumber(ARGV[i + 1]), maxRank)',
-    '  local jobKey = base .. id',
-    "  if redis.call('EXISTS', jobKey) == 1 then",
-    "    redis.call('HSET', jobKey, 'priority', rank)",
-    "    local score = redis.call('ZSCORE', KEYS[1], id)",
-    '    if score then',
-    '      local counter = tonumber(score) % 0x100000000',
-    "      redis.call('ZADD', KEYS[1], rank * 0x100000000 + counter, id)",
-    '    end',
+    'local rcall = redis.call',
+    "local ids = rcall('ZRANGE', indexKey, 0, -1)",
+    'for _, id in ipairs(ids) do',
+    "  if not rcall('ZSCORE', prioritizedKey, id) and not rcall('ZSCORE', delayedKey, id) then",
+    "    rcall('ZREM', indexKey, id)",
     '  end',
     'end',
-    'return 1',
+    "local entries = rcall('ZRANGE', indexKey, 0, -1, 'WITHSCORES')",
+    'local rep = {}',
+    'local distinct = {}',
+    'for i = 1, #entries, 2 do',
+    '  local pr = tonumber(entries[i + 1])',
+    '  if rep[entries[i + 1]] == nil then',
+    '    rep[entries[i + 1]] = entries[i]',
+    '    table.insert(distinct, pr)',
+    '  end',
+    'end',
+    'table.sort(distinct)',
+    'local currentRank = {}',
+    'for _, pr in ipairs(distinct) do',
+    '  local id = rep[tostring(pr)]',
+    "  if id == nil then id = rep[string.format('%.17g', pr)] end",
+    "  currentRank[pr] = tonumber(rcall('HGET', base .. id, 'priority')) or 1",
+    'end',
+    'local exists = false',
+    'local less = 0',
+    'for _, pr in ipairs(distinct) do',
+    '  if pr == p then exists = true end',
+    '  if pr < p then less = less + 1 end',
+    'end',
+    'local rank',
+    'if exists then',
+    '  for _, pr in ipairs(distinct) do if pr == p then rank = currentRank[pr] end end',
+    'else',
+    '  if less == 0 then',
+    '    rank = 1',
+    '  else',
+    '    rank = currentRank[distinct[less]] + 1',
+    '  end',
+    '  if rank > maxRank then rank = maxRank end',
+    '  local top = nil',
+    '  if #distinct > 0 then top = currentRank[distinct[#distinct]] end',
+    '  if top == nil or top < maxRank then',
+    '    for i = #distinct, less + 1, -1 do',
+    '      local pr = distinct[i]',
+    '      local newRank = math.min(currentRank[pr] + 1, maxRank)',
+    "      local members = rcall('ZRANGEBYSCORE', indexKey, pr, pr)",
+    '      for _, id in ipairs(members) do',
+    '        local jobKey = base .. id',
+    "        rcall('HSET', jobKey, 'priority', newRank)",
+    "        local score = rcall('ZSCORE', prioritizedKey, id)",
+    '        if score then',
+    '          local counter = tonumber(score) % 0x100000000',
+    "          rcall('ZADD', prioritizedKey, newRank * 0x100000000 + counter, id)",
+    '        end',
+    '      end',
+    '    end',
+    '  else',
+    '    if less > 0 then rank = currentRank[distinct[less]] else rank = 1 end',
+    '  end',
+    'end',
+    'if rank < 1 then rank = 1 end',
+    "local jobId = rcall('INCR', KEYS[3]) .. ''",
+    'local jobKey = base .. jobId',
+    'local opts = string.gsub(optsTemplate, \'"priority":0\', \'"priority":\' .. rank, 1)',
+    "rcall('HMSET', jobKey, 'name', name, 'data', data, 'opts', opts, 'timestamp', timestamp, 'delay', delay, 'priority', rank)",
+    "local maxEvents = rcall('HGET', KEYS[2], 'opts.maxLenEvents')",
+    "if not maxEvents then maxEvents = 10000 rcall('HSET', KEYS[2], 'opts.maxLenEvents', maxEvents) end",
+    "rcall('XADD', eventsKey, '*', 'event', 'added', 'jobId', jobId, 'name', name)",
+    "local paused = rcall('HGET', KEYS[2], 'paused')",
+    'if delay > 0 then',
+    '  local delayedTimestamp = timestamp + delay',
+    '  local minScore = delayedTimestamp * 0x1000',
+    '  local maxScore = (delayedTimestamp + 1) * 0x1000 - 1',
+    '  local score = minScore',
+    "  local result = rcall('ZREVRANGEBYSCORE', delayedKey, maxScore, minScore, 'WITHSCORES', 'LIMIT', 0, 1)",
+    '  if #result > 0 then',
+    '    local currentMax = tonumber(result[2])',
+    '    if currentMax >= maxScore then score = maxScore else score = currentMax + 1 end',
+    '  end',
+    "  rcall('ZADD', delayedKey, score, jobId)",
+    "  rcall('XADD', eventsKey, 'MAXLEN', '~', maxEvents, '*', 'event', 'delayed', 'jobId', jobId, 'delay', delayedTimestamp)",
+    "  local nxt = rcall('ZRANGE', delayedKey, 0, 0, 'WITHSCORES')",
+    "  if #nxt > 0 then rcall('ZADD', markerKey, tonumber(nxt[2]) / 0x1000, '1') end",
+    'else',
+    "  local counter = rcall('INCR', pcKey)",
+    "  rcall('ZADD', prioritizedKey, rank * 0x100000000 + counter % 0x100000000, jobId)",
+    "  if not paused then rcall('ZADD', markerKey, 0, '0') end",
+    "  rcall('XADD', eventsKey, 'MAXLEN', '~', maxEvents, '*', 'event', 'waiting', 'jobId', jobId)",
+    'end',
+    "rcall('ZADD', indexKey, p, jobId)",
+    'return jobId',
   ].join('\n');
-
-  private priorityLockKey(queue: Queue<DeliveryJob>): string {
-    return this.queueKeyPrefix + ':' + queue.name + ':bull-priority-lock';
-  }
-
-  private async acquirePriorityLock(
-    queue: Queue<DeliveryJob>
-  ): Promise<string> {
-    const token = randomUUID();
-    const key = this.priorityLockKey(queue);
-    for (;;) {
-      const ok = await this.redis.set(key, token, 'PX', 30000, 'NX');
-      if (ok === 'OK') {
-        return token;
-      }
-      await new Promise(resolve => setTimeout(resolve, 5));
-    }
-  }
-
-  private async releasePriorityLock(
-    queue: Queue<DeliveryJob>,
-    token: string
-  ): Promise<void> {
-    await this.redis.eval(
-      "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
-      1,
-      this.priorityLockKey(queue),
-      token
-    );
-  }
 
   private calculateRetryDelay(
     attempt: number,
