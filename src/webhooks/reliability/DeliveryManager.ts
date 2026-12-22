@@ -4,7 +4,9 @@
 
 import winston from 'winston';
 import { EventEmitter } from 'events';
-import { Queue, Worker } from 'bullmq';
+import { Queue, Worker, Job } from 'bullmq';
+import type { JobsOptions } from 'bullmq';
+import { randomUUID } from 'crypto';
 import Redis from 'ioredis';
 import {
   WebhookEvent,
@@ -57,6 +59,7 @@ export class DeliveryManager extends EventEmitter {
   private config: DeliveryManagerConfig;
   private logger: winston.Logger;
   private redis!: Redis;
+  private queueKeyPrefix = '';
   private mainQueue!: Queue<DeliveryJob>;
   private retryQueue!: Queue<DeliveryJob>;
   private deadLetterQueue!: Queue<DeliveryJob>;
@@ -150,6 +153,7 @@ export class DeliveryManager extends EventEmitter {
     // open the legacy queues of a deployment with queuePrefix 'tenant' on a
     // shared Redis. Keys are 'bullmq:<queuePrefix>:<name>:...'.
     const prefix = `bullmq:${this.config.queuePrefix}`;
+    this.queueKeyPrefix = prefix;
 
     // Main processing queue
     this.mainQueue = new Queue<DeliveryJob>('main', {
@@ -324,10 +328,15 @@ export class DeliveryManager extends EventEmitter {
     }
 
     // Add to queue
-    await this.mainQueue.add('deliver', job, {
-      delay: 0,
-      priority: this.toBullMqPriority(handler.priority),
-    });
+    await this.addWithBullPriority(
+      this.mainQueue,
+      'deliver',
+      job,
+      handler.priority,
+      {
+        delay: 0,
+      }
+    );
 
     if (this.config.enableMetrics) {
       this.metrics.totalJobs++;
@@ -449,10 +458,13 @@ export class DeliveryManager extends EventEmitter {
     job.scheduledAt = new Date(Date.now() + delay);
     job.error = error.message;
 
-    await this.retryQueue.add('retry', job, {
-      delay,
-      priority: this.toBullMqPriority(job.handler.priority),
-    });
+    await this.addWithBullPriority(
+      this.retryQueue,
+      'retry',
+      job,
+      job.handler.priority,
+      { delay }
+    );
 
     if (this.config.enableMetrics) {
       this.metrics.retryingJobs++;
@@ -475,19 +487,169 @@ export class DeliveryManager extends EventEmitter {
    * default-priority jobs with BullMQ's lowest priority instead, so explicit
    * priorities still run first and equal priorities stay FIFO (BullMQ orders
    * equal priorities by insertion).
+   *
+   * Bull also ordered fractional priorities and priorities above BullMQ's
+   * limit (PRIORITY_LIMIT = 2^21 - 1), both of which BullMQ rejects. Explicit
+   * priorities are therefore not passed through: each queue keeps a Bull-style
+   * priority index (a sorted set of job id -> original priority, scored like
+   * Bull's, so fractional and large values order exactly as in Bull), and the
+   * pending jobs are re-ranked into BullMQ priorities 1..2097150 by original
+   * priority, keeping insertion order within equal priorities. Ranks are
+   * dense, so they only run out if more than 2097150 distinct explicit
+   * priorities are pending in one queue at once; then the lowest-priority
+   * overflow ranks are merged into 2097150. Default-priority jobs always use
+   * 2097151 and stay last.
    */
-  private toBullMqPriority(priority?: number): number {
-    // BullMQ's maximum priority value (PRIORITY_LIMIT = 2^21 - 1).
-    const lowestPriority = 2097151;
+  private static readonly LOWEST_PRIORITY = 2097151;
+  // Temporary delay for explicitly prioritized jobs while they are ranked.
+  private static readonly PRIORITY_HOLD_MS = 24 * 60 * 60 * 1000;
+
+  private priorityIndexKey(queue: Queue<DeliveryJob>): string {
+    return this.queueKeyPrefix + ':' + queue.name + ':bull-priority-index';
+  }
+
+  private async addWithBullPriority(
+    queue: Queue<DeliveryJob>,
+    name: string,
+    job: DeliveryJob,
+    priority: number | undefined,
+    opts: JobsOptions = {}
+  ): Promise<void> {
     const value = priority || 0;
     if (value === 0) {
-      return lowestPriority;
+      await queue.add(name, job, {
+        ...opts,
+        priority: DeliveryManager.LOWEST_PRIORITY,
+      });
+      return;
     }
-    // Bull accepted priorities up to MAX_INT, but BullMQ rejects anything
-    // above PRIORITY_LIMIT. Clamp such legacy values to the lowest explicit
-    // priority (just ahead of default-priority jobs), so they still enqueue
-    // and still run before default-priority jobs.
-    return Math.min(value, lowestPriority - 1);
+
+    // Hold the new job in 'delayed' until it has its final rank, so a worker
+    // cannot pick it up while it still carries the placeholder priority.
+    const callerDelay = typeof opts.delay === 'number' ? opts.delay : 0;
+    const lockToken = await this.acquirePriorityLock(queue);
+    let added: Job<DeliveryJob> | undefined;
+    try {
+      added = await queue.add(name, job, {
+        ...opts,
+        delay: callerDelay > 0 ? callerDelay : DeliveryManager.PRIORITY_HOLD_MS,
+        priority: 1,
+      });
+      await this.redis.zadd(
+        this.priorityIndexKey(queue),
+        value,
+        String(added.id)
+      );
+      await this.rerankPendingJobs(queue);
+      if (callerDelay <= 0) {
+        await added.promote();
+      }
+    } catch (error) {
+      if (added && callerDelay <= 0) {
+        // Do not strand the job in the holding delay.
+        await added.promote().catch(() => undefined);
+      }
+      throw error;
+    } finally {
+      await this.releasePriorityLock(queue, lockToken);
+    }
+  }
+
+  /**
+   * Re-rank the pending (waiting, prioritized or delayed) jobs of a queue by
+   * their original Bull priority. Must be called while holding the queue's
+   * priority lock.
+   */
+  private async rerankPendingJobs(queue: Queue<DeliveryJob>): Promise<void> {
+    const indexKey = this.priorityIndexKey(queue);
+    const pending = await queue.getJobs(['waiting', 'prioritized', 'delayed']);
+    const pendingIds = new Set(pending.map(j => String(j.id)));
+
+    // Drop index entries whose jobs are no longer pending (processed or
+    // removed).
+    const indexed = await this.redis.zrange(indexKey, 0, -1);
+    const stale = indexed.filter(id => !pendingIds.has(id));
+    if (stale.length > 0) {
+      await this.redis.zrem(indexKey, ...stale);
+    }
+
+    // Jobs in Bull order: original priority ascending, ties by insertion
+    // (BullMQ job ids increase with insertion).
+    const scored = await this.redis.zrange(indexKey, 0, -1, 'WITHSCORES');
+    const explicit: { id: string; priority: number }[] = [];
+    for (let i = 0; i < scored.length; i += 2) {
+      explicit.push({ id: scored[i], priority: Number(scored[i + 1]) });
+    }
+    explicit.sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        Number(a.id) - Number(b.id) ||
+        a.id.localeCompare(b.id)
+    );
+
+    const base = this.queueKeyPrefix + ':' + queue.name + ':';
+    const args: (string | number)[] = [base];
+    explicit.forEach((entry, index) => {
+      args.push(entry.id, index + 1);
+    });
+    // Apply all ranks atomically. Jobs in the prioritized set keep their
+    // priority counter, which preserves insertion order for equal ranks;
+    // delayed jobs pick up the stored priority when they are promoted.
+    await this.redis.eval(
+      DeliveryManager.APPLY_RANKS_LUA,
+      1,
+      base + 'prioritized',
+      ...args
+    );
+  }
+
+  private static readonly APPLY_RANKS_LUA = [
+    'local base = ARGV[1]',
+    'local maxRank = 2097150',
+    'for i = 2, #ARGV, 2 do',
+    '  local id = ARGV[i]',
+    '  local rank = math.min(tonumber(ARGV[i + 1]), maxRank)',
+    '  local jobKey = base .. id',
+    "  if redis.call('EXISTS', jobKey) == 1 then",
+    "    redis.call('HSET', jobKey, 'priority', rank)",
+    "    local score = redis.call('ZSCORE', KEYS[1], id)",
+    '    if score then',
+    '      local counter = tonumber(score) % 0x100000000',
+    "      redis.call('ZADD', KEYS[1], rank * 0x100000000 + counter, id)",
+    '    end',
+    '  end',
+    'end',
+    'return 1',
+  ].join('\n');
+
+  private priorityLockKey(queue: Queue<DeliveryJob>): string {
+    return this.queueKeyPrefix + ':' + queue.name + ':bull-priority-lock';
+  }
+
+  private async acquirePriorityLock(
+    queue: Queue<DeliveryJob>
+  ): Promise<string> {
+    const token = randomUUID();
+    const key = this.priorityLockKey(queue);
+    for (;;) {
+      const ok = await this.redis.set(key, token, 'PX', 30000, 'NX');
+      if (ok === 'OK') {
+        return token;
+      }
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  }
+
+  private async releasePriorityLock(
+    queue: Queue<DeliveryJob>,
+    token: string
+  ): Promise<void> {
+    await this.redis.eval(
+      "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
+      1,
+      this.priorityLockKey(queue),
+      token
+    );
   }
 
   private calculateRetryDelay(
@@ -527,9 +689,12 @@ export class DeliveryManager extends EventEmitter {
     job.error = error.message;
     job.completedAt = new Date();
 
-    await this.deadLetterQueue.add('manual', job, {
-      priority: this.toBullMqPriority(job.handler.priority),
-    });
+    await this.addWithBullPriority(
+      this.deadLetterQueue,
+      'manual',
+      job,
+      job.handler.priority
+    );
 
     if (this.config.enableMetrics) {
       this.metrics.deadLetterJobs++;
@@ -680,9 +845,7 @@ export class DeliveryManager extends EventEmitter {
 
       // Bull enqueued this without a priority (Bull priority 0); keep that
       // default, mapped to BullMQ's ordering.
-      await this.mainQueue.add('deliver', job, {
-        priority: this.toBullMqPriority(),
-      });
+      await this.addWithBullPriority(this.mainQueue, 'deliver', job, 0);
       await dlqJob.remove();
 
       this.logger.info('Dead letter job requeued', { jobId });
