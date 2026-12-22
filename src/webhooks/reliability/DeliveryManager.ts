@@ -4,7 +4,7 @@
 
 import winston from 'winston';
 import { EventEmitter } from 'events';
-import Bull, { Queue, Job } from 'bull';
+import { Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
 import {
   WebhookEvent,
@@ -57,9 +57,12 @@ export class DeliveryManager extends EventEmitter {
   private config: DeliveryManagerConfig;
   private logger: winston.Logger;
   private redis!: Redis;
-  private mainQueue!: Queue;
-  private retryQueue!: Queue;
-  private deadLetterQueue!: Queue;
+  private mainQueue!: Queue<DeliveryJob>;
+  private retryQueue!: Queue<DeliveryJob>;
+  private deadLetterQueue!: Queue<DeliveryJob>;
+  private mainWorker!: Worker<DeliveryJob>;
+  private retryWorker!: Worker<DeliveryJob>;
+  private deadLetterWorker!: Worker<DeliveryJob>;
   private metrics: DeliveryMetrics;
   private idempotencyCache: Map<string, boolean> = new Map();
   private cleanupTimer?: ReturnType<typeof setTimeout>;
@@ -128,16 +131,16 @@ export class DeliveryManager extends EventEmitter {
   }
 
   private setupQueues(): void {
-    const redisConfig = {
+    const connection = {
       host: this.config.redis.host,
       port: this.config.redis.port,
       password: this.config.redis.password,
       db: this.config.redis.db || 0,
     };
 
-    // Main processing queue
-    this.mainQueue = new Bull(`${this.config.queuePrefix}:main`, {
-      redis: redisConfig,
+    // BullMQ forbids colons in queue names, so use a hyphen before each suffix.
+    this.mainQueue = new Queue<DeliveryJob>(`${this.config.queuePrefix}-main`, {
+      connection,
       defaultJobOptions: {
         removeOnComplete: 100,
         removeOnFail: 50,
@@ -146,52 +149,82 @@ export class DeliveryManager extends EventEmitter {
     });
 
     // Retry queue for failed jobs
-    this.retryQueue = new Bull(`${this.config.queuePrefix}:retry`, {
-      redis: redisConfig,
-      defaultJobOptions: {
-        removeOnComplete: 100,
-        removeOnFail: 50,
-        attempts: 1,
-      },
-    });
+    this.retryQueue = new Queue<DeliveryJob>(
+      `${this.config.queuePrefix}-retry`,
+      {
+        connection,
+        defaultJobOptions: {
+          removeOnComplete: 100,
+          removeOnFail: 50,
+          attempts: 1,
+        },
+      }
+    );
 
     // Dead letter queue for permanently failed jobs
-    this.deadLetterQueue = new Bull(`${this.config.queuePrefix}:dlq`, {
-      redis: redisConfig,
-      defaultJobOptions: {
-        removeOnComplete: 1000,
-        removeOnFail: false,
-      },
-    });
+    this.deadLetterQueue = new Queue<DeliveryJob>(
+      `${this.config.queuePrefix}-dlq`,
+      {
+        connection,
+        defaultJobOptions: {
+          removeOnComplete: 1000,
+          removeOnFail: false,
+        },
+      }
+    );
 
-    this.setupQueueProcessors();
-    this.setupQueueEventHandlers();
+    for (const queue of [
+      this.mainQueue,
+      this.retryQueue,
+      this.deadLetterQueue,
+    ]) {
+      queue.on('error', error => {
+        this.logger.error('Queue error', {
+          queue: queue.name,
+          error: error.message,
+        });
+      });
+    }
+
+    this.mainWorker = new Worker<DeliveryJob>(
+      this.mainQueue.name,
+      async job => this.processDelivery(job.data),
+      { connection }
+    );
+    this.retryWorker = new Worker<DeliveryJob>(
+      this.retryQueue.name,
+      async job => this.processRetry(job.data),
+      { connection }
+    );
+    this.deadLetterWorker = new Worker<DeliveryJob>(
+      this.deadLetterQueue.name,
+      async job => this.processManualIntervention(job.data),
+      { connection }
+    );
+
+    this.setupWorkerEventHandlers();
   }
 
-  private setupQueueProcessors(): void {
-    // Main queue processor
-    this.mainQueue.process('deliver', async (job: Job<DeliveryJob>) => {
-      return this.processDelivery(job.data);
-    });
+  private setupWorkerEventHandlers(): void {
+    for (const worker of [
+      this.mainWorker,
+      this.retryWorker,
+      this.deadLetterWorker,
+    ]) {
+      worker.on('error', error => {
+        this.logger.error('Worker error', {
+          queue: worker.name,
+          error: error.message,
+        });
+      });
+    }
 
-    // Retry queue processor
-    this.retryQueue.process('retry', async (job: Job<DeliveryJob>) => {
-      return this.processRetry(job.data);
-    });
-
-    // Dead letter queue processor (for manual intervention)
-    this.deadLetterQueue.process('manual', async (job: Job<DeliveryJob>) => {
-      return this.processManualIntervention(job.data);
-    });
-  }
-
-  private setupQueueEventHandlers(): void {
     // Main queue events
-    this.mainQueue.on('completed', (job: Job<DeliveryJob>) => {
+    this.mainWorker.on('completed', job => {
       if (this.config.enableMetrics) {
         this.metrics.completedJobs++;
         this.updateAverageProcessingTime(
-          Date.now() - job.data.createdAt.getTime()
+          Date.now() - new Date(job.data.createdAt).getTime()
         );
       }
 
@@ -204,7 +237,8 @@ export class DeliveryManager extends EventEmitter {
       this.emit('job:completed', job.data);
     });
 
-    this.mainQueue.on('failed', (job: Job<DeliveryJob>, error: Error) => {
+    this.mainWorker.on('failed', (job, error) => {
+      if (!job) return;
       if (this.config.enableMetrics) {
         this.metrics.failedJobs++;
       }
@@ -221,15 +255,16 @@ export class DeliveryManager extends EventEmitter {
     });
 
     // Similar event handlers for retry and dead letter queues
-    this.retryQueue.on('completed', (job: Job<DeliveryJob>) => {
+    this.retryWorker.on('completed', job => {
       this.emit('job:retry:completed', job.data);
     });
 
-    this.retryQueue.on('failed', (job: Job<DeliveryJob>, error: Error) => {
+    this.retryWorker.on('failed', (job, error) => {
+      if (!job) return;
       this.emit('job:retry:failed', job.data, error);
     });
 
-    this.deadLetterQueue.on('completed', (job: Job<DeliveryJob>) => {
+    this.deadLetterWorker.on('completed', job => {
       this.emit('job:dlq:completed', job.data);
     });
   }
@@ -528,12 +563,12 @@ export class DeliveryManager extends EventEmitter {
 
     try {
       // Clean up old completed jobs
-      await this.mainQueue.clean(cutoffTime, 'completed');
-      await this.retryQueue.clean(cutoffTime, 'completed');
+      await this.mainQueue.clean(cutoffTime, 0, 'completed');
+      await this.retryQueue.clean(cutoffTime, 0, 'completed');
 
       // Clean up old failed jobs (keep them longer)
-      await this.mainQueue.clean(cutoffTime * 2, 'failed');
-      await this.retryQueue.clean(cutoffTime * 2, 'failed');
+      await this.mainQueue.clean(cutoffTime * 2, 0, 'failed');
+      await this.retryQueue.clean(cutoffTime * 2, 0, 'failed');
 
       // Clean up idempotency cache (simple implementation)
       if (this.idempotencyCache.size > 10000) {
@@ -688,6 +723,13 @@ export class DeliveryManager extends EventEmitter {
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
     }
+
+    // Let in-flight handlers finish enqueueing retries before closing queues.
+    await Promise.all([
+      this.mainWorker.close(),
+      this.retryWorker.close(),
+      this.deadLetterWorker.close(),
+    ]);
 
     await Promise.all([
       this.mainQueue.close(),
