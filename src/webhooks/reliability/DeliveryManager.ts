@@ -336,10 +336,14 @@ export class DeliveryManager extends EventEmitter {
         handler.priority,
         {
           delay: 0,
-        }
+        },
+        idempotencyKey
       );
     } catch (error) {
-      // Enqueue failed, so allow a later exactly-once retry of this pair.
+      // The enqueue outcome may be unknown (for example the insertion ran but
+      // its reply was lost), so drop only the in-memory reservation and let a
+      // later retry consult the Redis exactly-once record, which is written in
+      // the same atomic script as the insertion.
       if (idempotencyKey !== undefined) {
         this.idempotencyCache.delete(idempotencyKey);
       }
@@ -509,8 +513,13 @@ export class DeliveryManager extends EventEmitter {
    * 2097151 and stay last.
    */
   private static readonly LOWEST_PRIORITY = 2097151;
-  private priorityIndexKey(queue: Queue<DeliveryJob>): string {
-    return this.queueKeyPrefix + ':' + queue.name + ':bull-priority-index';
+  private exactlyOnceKey(
+    queue: Queue<DeliveryJob>,
+    idempotencyKey: string
+  ): string {
+    return (
+      this.queueKeyPrefix + ':' + queue.name + ':exactly-once:' + idempotencyKey
+    );
   }
 
   private async addWithBullPriority(
@@ -518,10 +527,11 @@ export class DeliveryManager extends EventEmitter {
     name: string,
     job: DeliveryJob,
     priority: number | undefined,
-    opts: JobsOptions = {}
+    opts: JobsOptions = {},
+    idempotencyKey?: string
   ): Promise<void> {
     const value = priority || 0;
-    if (value === 0) {
+    if (value === 0 && idempotencyKey === undefined) {
       await queue.add(name, job, {
         ...opts,
         priority: DeliveryManager.LOWEST_PRIORITY,
@@ -543,32 +553,46 @@ export class DeliveryManager extends EventEmitter {
       attempts: defaults.attempts ?? 0,
     });
     const base = this.queueKeyPrefix + ':' + queue.name + ':';
+    // Exactly-once deliveries go through the script for default priorities
+    // too, so the duplicate check and the insertion are one atomic step on
+    // every path that uses the pair identity.
+    const exactlyOnce =
+      idempotencyKey === undefined
+        ? undefined
+        : this.exactlyOnceKey(queue, idempotencyKey);
     await this.redis.eval(
       DeliveryManager.ADD_PRIORITIZED_LUA,
-      9,
+      10,
       base + 'marker',
       base + 'meta',
       base + 'id',
       base + 'prioritized',
       base + 'delayed',
-      this.priorityIndexKey(queue),
+      // The priority index is deliberately not declared in KEYS: Redis checks
+      // declared script keys up front, so declaring it would reject the whole
+      // insertion when the index is read-only. The script derives it from the
+      // key base and tolerates index failures with pcall.
+      base + 'marker',
       base + 'wait',
       base + 'events',
       base + 'pc',
+      exactlyOnce ?? base + 'marker',
       base,
       name,
       JSON.stringify(job),
       Date.now(),
       delay,
       value,
-      optsTemplate
+      optsTemplate,
+      exactlyOnce === undefined ? 0 : 1,
+      value === 0 ? 1 : 0
     );
   }
 
   /**
    * Atomically enqueue an explicitly prioritized job with Bull ordering.
    *
-   * The queue's priority index (KEYS[6]) holds pending job ids scored by
+   * The queue's priority index (<base>bull-priority-index) holds pending job ids scored by
    * their original priority. Stale entries are dropped, the distinct pending
    * priorities are ranked densely into 1..2097150, and groups ranked after a
    * newly inserted priority are shifted up by one (only those groups are
@@ -576,7 +600,25 @@ export class DeliveryManager extends EventEmitter {
    * store it, placed in 'prioritized' or 'delayed' with its final rank.
    *
    * ARGV: [1] key base, [2] name, [3] JSON data, [4] timestamp, [5] delay,
-   *       [6] original priority, [7] opts JSON template with "priority":0.
+   *       [6] original priority, [7] opts JSON template with "priority":0,
+   *       [8] 1 for an exactly-once delivery, [9] 1 for a default-priority
+   *       (Bull priority 0) job.
+   *
+   * Exactly-once deliveries record the pair in KEYS[10] together with the
+   * insertion. The record is 'pending:<jobId>' before the job hash is
+   * written, and 'placed:<jobId>' once the job is stored and, for explicit
+   * priorities, indexed, before it is made runnable. A later insertion for
+   * the same pair returns the recorded job when it was placed (even if it has
+   * since completed and been removed) or is runnable, and otherwise finishes
+   * placing the recorded job instead of inserting a second one. An attempt
+   * that fails before the job is stored leaves no record, or a pending record
+   * without a job, so a later retry still inserts it.
+   *
+   * Index writes for explicitly prioritized jobs use pcall. If the index
+   * cannot be written (for example write permission denied on the index
+   * key), the job is still stored and queued with BullMQ's lowest explicit
+   * rank instead of failing, so a retry or dead-letter successor of an
+   * accepted delivery is never lost because of its index.
    */
   private static readonly ADD_PRIORITIZED_LUA = [
     'local base = ARGV[1]',
@@ -586,21 +628,52 @@ export class DeliveryManager extends EventEmitter {
     'local delay = tonumber(ARGV[5])',
     'local p = tonumber(ARGV[6])',
     'local optsTemplate = ARGV[7]',
-    'local indexKey = KEYS[6]',
+    'local indexKey = base .. "bull-priority-index"',
     'local prioritizedKey = KEYS[4]',
     'local delayedKey = KEYS[5]',
     'local pcKey = KEYS[9]',
     'local markerKey = KEYS[1]',
     'local eventsKey = KEYS[8]',
+    'local eoKey = KEYS[10]',
+    'local eo = ARGV[8] == "1"',
+    'local isDefault = ARGV[9] == "1"',
+    'local lowestRank = 2097151',
     'local maxRank = 2097150',
     'local rcall = redis.call',
-    "local ids = rcall('ZRANGE', indexKey, 0, -1)",
-    'for _, id in ipairs(ids) do',
-    "  if not rcall('ZSCORE', prioritizedKey, id) and not rcall('ZSCORE', delayedKey, id) then",
-    "    rcall('ZREM', indexKey, id)",
+    'local jobId',
+    'local resume = false',
+    'local rank',
+    'if eo then',
+    "  local rec = rcall('GET', eoKey)",
+    '  if rec then',
+    "    local sep = string.find(rec, ':', 1, true)",
+    '    local state = string.sub(rec, 1, sep - 1)',
+    '    local prevId = string.sub(rec, sep + 1)',
+    '    local prevKey = base .. prevId',
+    "    if rcall('EXISTS', prevKey) == 1 then",
+    "      if rcall('ZSCORE', prioritizedKey, prevId) or rcall('ZSCORE', delayedKey, prevId) or rcall('ZSCORE', base .. 'completed', prevId) or rcall('ZSCORE', base .. 'failed', prevId) or rcall('LPOS', base .. 'active', prevId) or rcall('LPOS', KEYS[7], prevId) or rcall('LPOS', base .. 'paused', prevId) then",
+    '        return prevId',
+    '      end',
+    '      jobId = prevId',
+    "      rank = tonumber(rcall('HGET', prevKey, 'priority')) or lowestRank",
+    '      resume = true',
+    "    elseif state == 'placed' then",
+    '      return prevId',
+    '    end',
     '  end',
     'end',
-    "local entries = rcall('ZRANGE', indexKey, 0, -1, 'WITHSCORES')",
+    'local indexOk = true',
+    'if not isDefault and not resume then',
+    "local ids = redis.pcall('ZRANGE', indexKey, 0, -1)",
+    "if type(ids) == 'table' and ids.err then indexOk = false ids = {} end",
+    'for _, id in ipairs(ids) do',
+    "  if not rcall('ZSCORE', prioritizedKey, id) and not rcall('ZSCORE', delayedKey, id) then",
+    "    local removed = redis.pcall('ZREM', indexKey, id)",
+    "    if type(removed) == 'table' and removed.err then indexOk = false end",
+    '  end',
+    'end',
+    "local entries = redis.pcall('ZRANGE', indexKey, 0, -1, 'WITHSCORES')",
+    "if type(entries) == 'table' and entries.err then indexOk = false entries = {} end",
     'local rep = {}',
     'local distinct = {}',
     'for i = 1, #entries, 2 do',
@@ -612,9 +685,12 @@ export class DeliveryManager extends EventEmitter {
     'end',
     'table.sort(distinct)',
     'local currentRank = {}',
-    'for _, pr in ipairs(distinct) do',
+    'for i, pr in ipairs(distinct) do',
     '  local id = rep[pr]',
     "  currentRank[pr] = tonumber(rcall('HGET', base .. id, 'priority')) or 1",
+    // Without a writable index, ranks cannot be kept consistent with it, so
+    // new explicit jobs use the lowest explicit rank.
+    '  if not indexOk then currentRank[pr] = math.min(i, maxRank) end',
     'end',
     'local function setRank(id, newRank)',
     "  rcall('HSET', base .. id, 'priority', newRank)",
@@ -646,7 +722,6 @@ export class DeliveryManager extends EventEmitter {
     '  if pr == p then exists = true end',
     '  if pr < p then less = less + 1 end',
     'end',
-    'local rank',
     'if exists then',
     '  for _, pr in ipairs(distinct) do if pr == p then rank = currentRank[pr] end end',
     'else',
@@ -668,16 +743,36 @@ export class DeliveryManager extends EventEmitter {
     '    if less > 0 then rank = currentRank[distinct[less]] else rank = 1 end',
     '  end',
     'end',
+    'end',
+    'if isDefault then rank = lowestRank end',
+    'if not indexOk and not isDefault then rank = maxRank end',
     'if rank < 1 then rank = 1 end',
-    "local jobId = rcall('INCR', KEYS[3]) .. ''",
+    'if not resume then',
+    "  jobId = rcall('INCR', KEYS[3]) .. ''",
+    '  if eo then',
+    "    local reserved = redis.pcall('SET', eoKey, 'pending:' .. jobId)",
+    // Without the record a later retry could not detect this insertion, so
+    // fail before the job is stored and let the caller retry.
+    "    if type(reserved) == 'table' and reserved.err then return reserved end",
+    '  end',
+    'end',
     'local jobKey = base .. jobId',
     // Record the index entry before the job is stored or made runnable, so a
     // failure on the index key (for example write permission) cannot leave a
     // queued job without an index entry. An entry whose job was never placed
     // is dropped by the stale cleanup of the next insertion.
-    "rcall('ZADD', indexKey, p, jobId)",
+    'if not isDefault then',
+    "  local indexed = redis.pcall('ZADD', indexKey, p, jobId)",
+    "  if type(indexed) == 'table' and indexed.err then",
+    '    indexOk = false',
+    '    if not resume then rank = maxRank end',
+    '  end',
+    'end',
+    'if not resume then',
     'local opts = string.gsub(optsTemplate, \'"priority":0\', \'"priority":\' .. rank, 1)',
     "rcall('HMSET', jobKey, 'name', name, 'data', data, 'opts', opts, 'timestamp', timestamp, 'delay', delay, 'priority', rank)",
+    'end',
+    "if eo then rcall('SET', eoKey, 'placed:' .. jobId) end",
     "local maxEvents = rcall('HGET', KEYS[2], 'opts.maxLenEvents')",
     "if not maxEvents then maxEvents = 10000 rcall('HSET', KEYS[2], 'opts.maxLenEvents', maxEvents) end",
     "rcall('XADD', eventsKey, '*', 'event', 'added', 'jobId', jobId, 'name', name)",
