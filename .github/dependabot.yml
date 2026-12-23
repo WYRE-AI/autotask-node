@@ -43,7 +43,7 @@ updates:
         update-types: ["version-update:semver-major"]
       # uuid is BOTH a direct dependency and a top-level `overrides` entry (added
       # together in the uuid 11->14 major bump -- the override is load-bearing,
-      # forcing bull/exceljs's own transitive uuid deps up to 14.x instead of
+      # forcing exceljs's transitive uuid dependency up to 14.x instead of
       # resolving independently to 8.3.2; do NOT remove it as "redundant").
       # npm requires the two fields to match EXACTLY, not just range-compatibly,
       # so Dependabot's grouped update tries to bump the override alone and fails

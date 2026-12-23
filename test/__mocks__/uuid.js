@@ -3,7 +3,7 @@
 // uuid v14 ships native ESM (`export` keyword in dist-node), which Jest's CJS
 // runtime cannot load. The override pin in package.json keeps the patched
 // version on disk for runtime use; this shim keeps unit tests working by
-// reimplementing the surface we (and transitive deps like bull/exceljs) touch.
+// reimplementing the surface we (and transitive deps like exceljs) touch.
 
 const { randomUUID } = require('crypto');
 

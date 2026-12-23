@@ -41,8 +41,8 @@
     "lodash": "^4.17.21",
     "moment": "^2.29.4",
     "node-cron": "^3.0.2",
-    "bull": "^4.11.3",
-    "redis": "^4.6.7",
+    "bullmq": "^6.9.0",
+    "redis": "^5.0.0",
     "pg": "^8.11.1"
   },
   "devDependencies": {

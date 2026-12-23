@@ -691,15 +691,15 @@ app.listen(3000, () => {
 ### Batch Processing with Queue
 
 ```typescript
-import Bull from 'bull'
+import { Queue, Worker } from 'bullmq'
 
 // Create job queue
-const ticketProcessingQueue = new Bull('ticket processing', {
-  redis: { host: 'localhost', port: 6379 }
-})
+const connection = { host: 'localhost', port: 6379 }
+const ticketProcessingQueue = new Queue('ticket processing', { connection })
+ticketProcessingQueue.on('error', error => console.error('Queue error', error))
 
 // Process tickets in batches
-ticketProcessingQueue.process('update-tickets', async (job) => {
+const worker = new Worker(ticketProcessingQueue.name, async job => {
   const { ticketIds, updates } = job.data
   
   console.log(`Processing ${ticketIds.length} tickets`)
@@ -718,7 +718,8 @@ ticketProcessingQueue.process('update-tickets', async (job) => {
   }
   
   return results
-})
+}, { connection })
+worker.on('error', error => console.error('Worker error', error))
 
 // Add jobs to queue
 async function bulkUpdateTickets(ticketIds: number[], updates: any) {
