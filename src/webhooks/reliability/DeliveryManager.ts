@@ -328,8 +328,9 @@ export class DeliveryManager extends EventEmitter {
     }
 
     // Add to queue
+    let inserted: boolean;
     try {
-      await this.addWithBullPriority(
+      inserted = await this.addWithBullPriority(
         this.mainQueue,
         'deliver',
         job,
@@ -348,6 +349,17 @@ export class DeliveryManager extends EventEmitter {
         this.idempotencyCache.delete(idempotencyKey);
       }
       throw error;
+    }
+
+    if (!inserted) {
+      // Redis already holds this exactly-once pair (for example after the
+      // in-memory cache was cleared or the process restarted).
+      this.logger.debug('Duplicate delivery prevented', {
+        eventId: event.id,
+        handlerName: handler.name,
+        idempotencyKey,
+      });
+      return job.id;
     }
 
     if (this.config.enableMetrics) {
@@ -513,6 +525,22 @@ export class DeliveryManager extends EventEmitter {
    * 2097151 and stay last.
    */
   private static readonly LOWEST_PRIORITY = 2097151;
+  /**
+   * Lifetime of an exactly-once record. Long enough to cover the job's own
+   * lifetime and later redeliveries of the same event, and never shorter
+   * than a day, so records neither grow without bound nor block a pair
+   * forever.
+   */
+  private exactlyOnceTtlMs(): number {
+    const day = 24 * 60 * 60 * 1000;
+    const maxJobAge = Number(this.config.maxJobAge);
+    return Math.max(
+      day,
+      Number.isFinite(maxJobAge) ? maxJobAge : 0,
+      Number.isFinite(maxJobAge) ? maxJobAge * 7 : 0
+    );
+  }
+
   private exactlyOnceKey(
     queue: Queue<DeliveryJob>,
     idempotencyKey: string
@@ -529,14 +557,14 @@ export class DeliveryManager extends EventEmitter {
     priority: number | undefined,
     opts: JobsOptions = {},
     idempotencyKey?: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     const value = priority || 0;
     if (value === 0 && idempotencyKey === undefined) {
       await queue.add(name, job, {
         ...opts,
         priority: DeliveryManager.LOWEST_PRIORITY,
       });
-      return;
+      return true;
     }
 
     // Explicit priorities (including fractional ones and values above
@@ -560,7 +588,7 @@ export class DeliveryManager extends EventEmitter {
       idempotencyKey === undefined
         ? undefined
         : this.exactlyOnceKey(queue, idempotencyKey);
-    await this.redis.eval(
+    const result = (await this.redis.eval(
       DeliveryManager.ADD_PRIORITIZED_LUA,
       10,
       base + 'marker',
@@ -585,8 +613,12 @@ export class DeliveryManager extends EventEmitter {
       value,
       optsTemplate,
       exactlyOnce === undefined ? 0 : 1,
-      value === 0 ? 1 : 0
-    );
+      value === 0 ? 1 : 0,
+      exactlyOnce === undefined ? 0 : this.exactlyOnceTtlMs()
+    )) as [string, number] | string;
+    // The script returns {jobId, inserted}; inserted is 0 when an
+    // exactly-once pair was already recorded and nothing new was queued.
+    return Array.isArray(result) ? Number(result[1]) !== 0 : true;
   }
 
   /**
@@ -602,7 +634,10 @@ export class DeliveryManager extends EventEmitter {
    * ARGV: [1] key base, [2] name, [3] JSON data, [4] timestamp, [5] delay,
    *       [6] original priority, [7] opts JSON template with "priority":0,
    *       [8] 1 for an exactly-once delivery, [9] 1 for a default-priority
-   *       (Bull priority 0) job.
+   *       (Bull priority 0) job, [10] exactly-once record TTL in ms.
+   *
+   * Returns {jobId, inserted}: inserted is 0 when the exactly-once pair was
+   * already recorded and no job was queued.
    *
    * Exactly-once deliveries record the pair in KEYS[10] together with the
    * insertion. The record is 'pending:<jobId>' before the job hash is
@@ -610,7 +645,9 @@ export class DeliveryManager extends EventEmitter {
    * priorities, indexed, before it is made runnable. A later insertion for
    * the same pair returns the recorded job when it was placed (even if it has
    * since completed and been removed) or is runnable, and otherwise finishes
-   * placing the recorded job instead of inserting a second one. An attempt
+   * placing the recorded job instead of inserting a second one, ranking it
+   * again against the priorities pending at that time. Both records expire
+   * after the TTL in ARGV[10]. An attempt
    * that fails before the job is stored leaves no record, or a pending record
    * without a job, so a later retry still inserts it.
    *
@@ -636,6 +673,7 @@ export class DeliveryManager extends EventEmitter {
     'local eventsKey = KEYS[8]',
     'local eoKey = KEYS[10]',
     'local eo = ARGV[8] == "1"',
+    'local eoTtl = tonumber(ARGV[10])',
     'local isDefault = ARGV[9] == "1"',
     'local lowestRank = 2097151',
     'local maxRank = 2097150',
@@ -652,18 +690,17 @@ export class DeliveryManager extends EventEmitter {
     '    local prevKey = base .. prevId',
     "    if rcall('EXISTS', prevKey) == 1 then",
     "      if rcall('ZSCORE', prioritizedKey, prevId) or rcall('ZSCORE', delayedKey, prevId) or rcall('ZSCORE', base .. 'completed', prevId) or rcall('ZSCORE', base .. 'failed', prevId) or rcall('LPOS', base .. 'active', prevId) or rcall('LPOS', KEYS[7], prevId) or rcall('LPOS', base .. 'paused', prevId) then",
-    '        return prevId',
+    '        return { prevId, 0 }',
     '      end',
     '      jobId = prevId',
-    "      rank = tonumber(rcall('HGET', prevKey, 'priority')) or lowestRank",
     '      resume = true',
     "    elseif state == 'placed' then",
-    '      return prevId',
+    '      return { prevId, 0 }',
     '    end',
     '  end',
     'end',
     'local indexOk = true',
-    'if not isDefault and not resume then',
+    'if not isDefault then',
     "local ids = redis.pcall('ZRANGE', indexKey, 0, -1)",
     "if type(ids) == 'table' and ids.err then indexOk = false ids = {} end",
     'for _, id in ipairs(ids) do',
@@ -750,7 +787,7 @@ export class DeliveryManager extends EventEmitter {
     'if not resume then',
     "  jobId = rcall('INCR', KEYS[3]) .. ''",
     '  if eo then',
-    "    local reserved = redis.pcall('SET', eoKey, 'pending:' .. jobId)",
+    "    local reserved = redis.pcall('SET', eoKey, 'pending:' .. jobId, 'PX', eoTtl)",
     // Without the record a later retry could not detect this insertion, so
     // fail before the job is stored and let the caller retry.
     "    if type(reserved) == 'table' and reserved.err then return reserved end",
@@ -772,7 +809,16 @@ export class DeliveryManager extends EventEmitter {
     'local opts = string.gsub(optsTemplate, \'"priority":0\', \'"priority":\' .. rank, 1)',
     "rcall('HMSET', jobKey, 'name', name, 'data', data, 'opts', opts, 'timestamp', timestamp, 'delay', delay, 'priority', rank)",
     'end',
-    "if eo then rcall('SET', eoKey, 'placed:' .. jobId) end",
+    'if resume then',
+    // Store the rank computed against the priorities pending now.
+    "  rcall('HSET', jobKey, 'priority', rank)",
+    "  local storedOpts = rcall('HGET', jobKey, 'opts')",
+    '  if storedOpts then',
+    '    storedOpts = string.gsub(storedOpts, \'"priority":%d\', \'"priority":\' .. rank, 1)',
+    "    rcall('HSET', jobKey, 'opts', storedOpts)",
+    '  end',
+    'end',
+    "if eo then rcall('SET', eoKey, 'placed:' .. jobId, 'PX', eoTtl) end",
     "local maxEvents = rcall('HGET', KEYS[2], 'opts.maxLenEvents')",
     "if not maxEvents then maxEvents = 10000 rcall('HSET', KEYS[2], 'opts.maxLenEvents', maxEvents) end",
     "rcall('XADD', eventsKey, '*', 'event', 'added', 'jobId', jobId, 'name', name)",
@@ -797,7 +843,7 @@ export class DeliveryManager extends EventEmitter {
     "  if not paused then rcall('ZADD', markerKey, 0, '0') end",
     "  rcall('XADD', eventsKey, 'MAXLEN', '~', maxEvents, '*', 'event', 'waiting', 'jobId', jobId)",
     'end',
-    'return jobId',
+    'return { jobId, 1 }',
   ].join('\n');
 
   private calculateRetryDelay(
