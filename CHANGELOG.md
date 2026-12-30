@@ -430,3 +430,13 @@ _To report issues or request features, please [open an issue](https://github.com
 - Correcting the note above (added 2026-05-20): the 2 remaining moderate advisories it described as needing a breaking `--force` change (`brace-expansion`, `ip-address`) are also resolved now — same non-force `npm audit fix`, same transitive-`npm`-CLI path. `npm audit` reports 0 vulnerabilities as of this change.
 
 - Updated dependencies to clear open Dependabot alerts, including `axios` 1.21.0 (#306), `parse5` 8.1.1 (#307), the `qs` override to `^6.16.0` (#251), `uuid` 14.0.2 (#239), and the consolidated alert fixes in #299, #241 and #236.
+
+## 3.0.1 release notes
+
+### Changed
+
+- Migrated the package scope from `@wyre-technology/autotask-node` to `@wyre-ai/autotask-node`, published under `WYRE-AI` GitHub Packages. Consumers should install `@wyre-ai/autotask-node` and point the `@wyre-ai` scope at `https://npm.pkg.github.com`. Repository, homepage and issue links now point to `WYRE-AI/autotask-node`.
+
+### Security
+
+- Updated `axios` to `1.23.0` (#311, Dependabot alert #268).
